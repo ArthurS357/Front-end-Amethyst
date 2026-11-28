@@ -109,6 +109,7 @@
     ".luatools-alert-overlay",
     ".luatools-confirm-overlay",
     ".luatools-loadedapps-overlay",
+    ".luatools-backup-catalog-overlay",
   ];
   const OVERLAY_SELECTOR_STRING = OVERLAY_SELECTORS.join(", ");
 
@@ -220,26 +221,30 @@
     });
 
     if (state.focusableElements.length > 0) {
-      focusElement(0);
+      const keepIdx =
+        document.activeElement && document.activeElement.tagName === "INPUT"
+          ? state.focusableElements.indexOf(document.activeElement)
+          : -1;
+      focusElement(keepIdx >= 0 ? keepIdx : 0);
     }
   }
 
   function focusElement(index) {
-    const prevElement = state.focusableElements[state.currentFocusIndex];
-    if (prevElement) {
-      prevElement.blur();
-      prevElement.classList.remove("active-focus");
-    }
-
     if (index < 0) index = 0;
     if (index >= state.focusableElements.length)
       index = state.focusableElements.length - 1;
 
+    const prevElement = state.focusableElements[state.currentFocusIndex];
+    const element = state.focusableElements[index];
+    if (prevElement && prevElement !== element) {
+      if (document.activeElement === prevElement) prevElement.blur();
+      prevElement.classList.remove("active-focus");
+    }
+
     state.currentFocusIndex = index;
 
-    const element = state.focusableElements[index];
     if (element) {
-      element.focus();
+      if (document.activeElement !== element) element.focus();
       element.classList.add("active-focus");
       element.scrollIntoView({
         behavior: "smooth",
@@ -419,6 +424,21 @@
     const hasActiveOverlay = document.querySelector(OVERLAY_SELECTOR_STRING);
 
     if (hasActiveOverlay && state.gamepadConnected) {
+      const target = event.target;
+      const isTextInput =
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA") &&
+        !target.readOnly &&
+        !target.disabled;
+      if (
+        isTextInput &&
+        (event.key === "Backspace" ||
+          event.key === " " ||
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight")
+      ) {
+        return;
+      }
       // Block arrow keys, Enter, Escape, Backspace and other navigation keys
       // Note: Steam may translate gamepad B button to Escape or Backspace
       const navKeys = [
@@ -612,6 +632,31 @@
     "backup.error.corrupt": "O backup falhou na verificação de integridade e não foi instalado.",
     "backup.error.timeout": "A restauração do backup excedeu o tempo limite. Verifique o app LuaTools e tente novamente.",
     "backup.error.generic": "Falha ao restaurar o jogo pelo backup local. Tente novamente ou reabra esta janela para escolher uma fonte online.",
+    "backup.error.downloadInProgress": "Já existe um download em andamento para este jogo no LuaTools.",
+    "backup.error.steamNotFound": "Pasta de instalação da Steam não localizada pelo LuaTools.",
+    "menu.localBackup": "Backup local ({count})",
+    "backup.catalog.title": "Backup local ({count})",
+    "backup.catalog.updated": "Índice atualizado em {date}",
+    "backup.catalog.noUpdateDate": "Cofre local de manifests",
+    "backup.catalog.refresh": "Atualizar lista",
+    "backup.catalog.refreshing": "Atualizando…",
+    "backup.catalog.searchPlaceholder": "Buscar por nome ou AppID…",
+    "backup.catalog.searchAria": "Buscar jogos no backup local",
+    "backup.catalog.filterAll": "Todos",
+    "backup.catalog.filterComplete": "Completos",
+    "backup.catalog.filterLuaOnly": "Só .lua",
+    "backup.catalog.badgeLuaOnly": "Somente .lua",
+    "backup.catalog.openStore": "Loja Steam",
+    "backup.catalog.openStoreAria": "Abrir página da Loja Steam para {name}",
+    "backup.catalog.install": "Instalar",
+    "backup.catalog.installing": "Restaurando…",
+    "backup.catalog.installed": "Instalado",
+    "backup.catalog.restartHint": "Reinicie a Steam para carregar o jogo na biblioteca.",
+    "backup.catalog.emptyVault": "Nenhum jogo salvo no cofre de backup local ainda.",
+    "backup.catalog.emptyFilter": "Nenhum jogo corresponde à busca ou filtro atual.",
+    "backup.catalog.loading": "Carregando catálogo de backup…",
+    "backup.catalog.loadError": "Não foi possível carregar o catálogo de backup local.",
+    "backup.catalog.unknownGame": "Jogo desconhecido",
   };
   const LT_LOCALE_PATCH = { "pt-BR": LT_LOCALE_PATCH_PT, pt: LT_LOCALE_PATCH_PT };
   const LT_LOCALE_CACHE = {};
@@ -826,17 +871,24 @@
   // Local manifest backup discovery & restore cache (session-scoped).
   // Old GUIs (< v1.8.7 / unmapped bridge) return bare {success:true} without boolean `enabled`,
   // switching apiState to "unsupported" on the first probe without waiting 5s.
+  const BACKUP_INDEX_TTL_MS = 30000;
+
   const backupState = {
     apiState: "unknown", // "unknown" | "supported" | "unsupported"
     statusByApp: Object.create(null),
     inFlight: Object.create(null),
     cooldownUntil: 0,
+    index: null,
+    indexInFlight: null,
+    catalogRestoringAppId: null,
   };
 
   function invalidateBackupCache(appid) {
     if (appid == null) {
       backupState.statusByApp = Object.create(null);
       backupState.inFlight = Object.create(null);
+      backupState.index = null;
+      backupState.indexInFlight = null;
       return;
     }
     const key = String(appid);
@@ -943,6 +995,109 @@
     return promise;
   }
 
+  function fetchBackupIndex(forceRefresh) {
+    if (backupState.apiState === "unsupported") return Promise.resolve(null);
+    if (!forceRefresh && backupState.cooldownUntil > Date.now()) {
+      return Promise.resolve(null);
+    }
+    if (
+      !forceRefresh &&
+      backupState.index &&
+      Date.now() - backupState.index.fetchedAt < BACKUP_INDEX_TTL_MS
+    ) {
+      return Promise.resolve(backupState.index);
+    }
+    if (!forceRefresh && backupState.indexInFlight) {
+      return backupState.indexInFlight;
+    }
+
+    const promise = ltBridgeCallRaw("GetBackupIndex", {})
+      .then(function (res) {
+        if (res.timedOut) {
+          backupState.cooldownUntil = Date.now() + 10000;
+          return null;
+        }
+        if (res.error || !res.payload || typeof res.payload !== "object") {
+          return null;
+        }
+        if (res.payload.success === false) {
+          if (res.payload.error === "Not found") {
+            backupState.apiState = "unsupported";
+          }
+          return null;
+        }
+        if (typeof res.payload.enabled !== "boolean") {
+          backupState.apiState = "unsupported";
+          return null;
+        }
+        backupState.apiState = "supported";
+        backupState.cooldownUntil = 0;
+
+        if (res.payload.enabled !== true) {
+          const disabledIndex = {
+            enabled: false,
+            updatedAtUtc: null,
+            games: [],
+            fetchedAt: Date.now(),
+          };
+          backupState.index = disabledIndex;
+          return disabledIndex;
+        }
+        if (!Array.isArray(res.payload.games)) return null;
+
+        const games = [];
+        for (let i = 0; i < res.payload.games.length; i++) {
+          const g = res.payload.games[i];
+          if (!g || typeof g !== "object") continue;
+          const validAppId =
+            typeof g.appId === "number" &&
+            Number.isInteger(g.appId) &&
+            g.appId > 0
+              ? g.appId
+              : null;
+          const rawName = typeof g.name === "string" ? g.name.trim() : "";
+          const displayName =
+            rawName ||
+            (validAppId
+              ? "AppID " + validAppId
+              : t("backup.catalog.unknownGame", "Unknown game"));
+          games.push({
+            appId: validAppId,
+            displayName,
+            hasManifests: g.hasManifests === true,
+            manifestCount: Number.isFinite(Number(g.manifestCount))
+              ? Math.max(0, Math.floor(Number(g.manifestCount)))
+              : 0,
+            updatedAtUtc:
+              typeof g.updatedAtUtc === "string" && g.updatedAtUtc
+                ? g.updatedAtUtc
+                : null,
+          });
+        }
+
+        const normalized = {
+          enabled: true,
+          updatedAtUtc:
+            typeof res.payload.updatedAtUtc === "string" &&
+            res.payload.updatedAtUtc
+              ? res.payload.updatedAtUtc
+              : null,
+          games,
+          fetchedAt: Date.now(),
+        };
+        backupState.index = normalized;
+        return normalized;
+      })
+      .finally(function () {
+        if (backupState.indexInFlight === promise) {
+          backupState.indexInFlight = null;
+        }
+      });
+
+    backupState.indexInFlight = promise;
+    return promise;
+  }
+
   function formatBackupDate(iso) {
     if (!iso) return "";
     try {
@@ -958,6 +1113,18 @@
 
   function mapBackupInstallError(rawError) {
     const msg = String(rawError || "");
+    if (/download already in progress/i.test(msg)) {
+      return t(
+        "backup.error.downloadInProgress",
+        "A download is already in progress for this game in LuaTools.",
+      );
+    }
+    if (/steam is not located|steam.*not found/i.test(msg)) {
+      return t(
+        "backup.error.steamNotFound",
+        "Steam installation folder was not located by LuaTools.",
+      );
+    }
     if (/not enabled|disabled/i.test(msg)) {
       return t(
         "backup.error.disabled",
@@ -982,19 +1149,91 @@
     );
   }
 
-  function formatBackupMeta(status) {
-    if (!status) return "";
-    let countText;
-    if (!status.hasManifests || status.manifestCount === 0) {
-      countText = t("backup.meta.luaOnly", "Lua only (no manifests)");
-    } else if (status.manifestCount === 1) {
-      countText = t("backup.meta.manifestOne", "1 manifest");
-    } else {
-      countText = t("backup.meta.manifests", "{count} manifests").replace(
-        "{count}",
-        String(status.manifestCount),
+  function formatBackupManifestCount(manifestCount) {
+    const cnt = Number.isFinite(Number(manifestCount))
+      ? Math.max(0, Math.floor(Number(manifestCount)))
+      : 0;
+    if (cnt === 1) return t("backup.meta.manifestOne", "1 manifest");
+    return t("backup.meta.manifests", "{count} manifests").replace(
+      "{count}",
+      String(cnt),
+    );
+  }
+
+  function formatBackupSuccessText(manifestCount) {
+    const cnt = Number.isFinite(Number(manifestCount))
+      ? Math.max(0, Math.floor(Number(manifestCount)))
+      : 0;
+    if (cnt === 1) {
+      return t(
+        "backup.restore.successOneManifest",
+        "Restored from local backup (1 manifest).",
       );
     }
+    if (cnt > 1) {
+      return t(
+        "backup.restore.successWithManifests",
+        "Restored from local backup ({count} manifests).",
+      ).replace("{count}", String(cnt));
+    }
+    return t(
+      "backup.restore.success",
+      "Game restored from local backup successfully.",
+    );
+  }
+
+  function normalizeSearchText(str) {
+    const s = String(str || "");
+    try {
+      return s
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .trim();
+    } catch (_) {
+      return s.toLowerCase().trim();
+    }
+  }
+
+  function getCurrentPageAppId() {
+    try {
+      const match =
+        window.location.href.match(
+          /https:\/\/store\.steampowered\.com\/app\/(\d+)/,
+        ) ||
+        window.location.href.match(
+          /https:\/\/steamcommunity\.com\/app\/(\d+)/,
+        );
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (Number.isInteger(parsed) && parsed > 0) return parsed;
+      }
+      if (
+        Number.isInteger(window.__LuaToolsCurrentAppId) &&
+        window.__LuaToolsCurrentAppId > 0
+      ) {
+        return window.__LuaToolsCurrentAppId;
+      }
+    } catch (_) {}
+    return NaN;
+  }
+
+  function syncStorePageAfterInstall(appid) {
+    if (getCurrentPageAppId() !== appid) return;
+    try {
+      const btn = document.querySelector(".luatools-button");
+      if (btn && btn.parentElement) btn.parentElement.removeChild(btn);
+    } catch (_) {}
+    window.__LuaToolsButtonInserted = false;
+    window.__LuaToolsGameAdded = true;
+  }
+
+  function formatBackupMeta(status) {
+    if (!status) return "";
+    const countText =
+      !status.hasManifests || status.manifestCount === 0
+        ? t("backup.meta.luaOnly", "Lua only (no manifests)")
+        : formatBackupManifestCount(status.manifestCount);
     if (status.updatedAtUtc) {
       const dateStr = formatBackupDate(status.updatedAtUtc);
       if (dateStr) {
@@ -1238,25 +1477,7 @@
         const sEl = q(".luatools-status");
         if (sEl) {
           sEl.style.color = colors.textSecondary;
-          const cnt = Number.isFinite(Number(manifestCount))
-            ? Math.max(0, Number(manifestCount))
-            : 0;
-          if (cnt === 1) {
-            sEl.textContent = t(
-              "backup.restore.successOneManifest",
-              "Restored from local backup (1 manifest).",
-            );
-          } else if (cnt > 1) {
-            sEl.textContent = t(
-              "backup.restore.successWithManifests",
-              "Restored from local backup ({count} manifests).",
-            ).replace("{count}", String(cnt));
-          } else {
-            sEl.textContent = t(
-              "backup.restore.success",
-              "Game restored from local backup successfully.",
-            );
-          }
+          sEl.textContent = formatBackupSuccessText(manifestCount);
         }
         const hide = q(".luatools-hide-btn");
         if (hide) {
@@ -1761,6 +1982,10 @@
       '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4M12 16h.01"/>',
     archive:
       '<rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/>',
+    refresh:
+      '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>',
+    external:
+      '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6"/><path d="M10 14 21 3"/>',
     discord:
       '<path fill="currentColor" stroke="none" d="M19.27 5.33C17.94 4.71 16.5 4.26 15 4a.09.09 0 0 0-.07.03c-.18.33-.39.76-.53 1.09a16.09 16.09 0 0 0-4.8 0c-.14-.34-.35-.76-.54-1.09-.01-.02-.04-.03-.07-.03-1.5.26-2.93.71-4.27 1.33-.01 0-.02.01-.03.02-2.72 4.07-3.47 8.03-3.1 11.95 0 .02.01.04.03.05 1.8 1.32 3.53 2.12 5.24 2.65.03.01.06 0 .07-.02.4-.55.76-1.13 1.07-1.74.02-.04 0-.08-.04-.09-.57-.22-1.11-.48-1.64-.78-.04-.02-.04-.08-.01-.11.11-.08.22-.17.33-.25.02-.02.05-.02.07-.01 3.44 1.57 7.15 1.57 10.55 0 .02-.01.05-.01.07.01.11.09.22.17.33.26.04.03.04.09-.01.11-.52.31-1.07.56-1.64.78-.04.01-.05.06-.04.09.32.61.68 1.19 1.07 1.74.03.01.06.02.09.01 1.72-.53 3.45-1.33 5.25-2.65.02-.01.03-.03.03-.05.44-4.53-.73-8.46-3.1-11.95-.01-.01-.02-.02-.04-.02zM8.52 14.91c-1.03 0-1.89-.95-1.89-2.12s.84-2.12 1.89-2.12c1.06 0 1.9.96 1.89 2.12 0 1.17-.84 2.12-1.89 2.12zm6.97 0c-1.03 0-1.89-.95-1.89-2.12s.84-2.12 1.89-2.12c1.06 0 1.9.96 1.89 2.12 0 1.17-.83 2.12-1.89 2.12z"/>',
   });
@@ -1928,6 +2153,7 @@
             .luatools-settings-overlay,
             .luatools-overlay,
             .luatools-loadedapps-overlay,
+            .luatools-backup-catalog-overlay,
             .luatools-alert-overlay,
             .luatools-confirm-overlay {
                 position: fixed;
@@ -1973,18 +2199,18 @@
             }
 
             /* Subtle themed WebKit scrollbars inside modals & lists */
-            :is(.lt-modal, .lt-apps-list)::-webkit-scrollbar {
+            :is(.lt-modal, .lt-apps-list, .lt-catalog-list)::-webkit-scrollbar {
                 width: 6px;
                 height: 6px;
             }
-            :is(.lt-modal, .lt-apps-list)::-webkit-scrollbar-track {
+            :is(.lt-modal, .lt-apps-list, .lt-catalog-list)::-webkit-scrollbar-track {
                 background: transparent;
             }
-            :is(.lt-modal, .lt-apps-list)::-webkit-scrollbar-thumb {
+            :is(.lt-modal, .lt-apps-list, .lt-catalog-list)::-webkit-scrollbar-thumb {
                 background: rgba(${rgbString}, 0.28);
                 border-radius: ${ds.radius.pill};
             }
-            :is(.lt-modal, .lt-apps-list)::-webkit-scrollbar-thumb:hover {
+            :is(.lt-modal, .lt-apps-list, .lt-catalog-list)::-webkit-scrollbar-thumb:hover {
                 background: rgba(${rgbString}, 0.52);
             }
 
@@ -2418,6 +2644,275 @@
                 align-items: center;
             }
 
+            /* Local backup catalog modal */
+            .lt-catalog-header-main {
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+                min-width: 0;
+                flex: 1;
+            }
+            .lt-catalog-subtitle {
+                font-size: 12px;
+                color: ${theme.textSecondary};
+                line-height: 1.4;
+                font-variant-numeric: tabular-nums;
+            }
+            .lt-catalog-toolbar {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                margin-bottom: 14px;
+            }
+            .lt-catalog-search-wrap {
+                position: relative;
+                display: flex;
+                align-items: center;
+            }
+            .lt-catalog-search-icon {
+                position: absolute;
+                left: 12px;
+                color: ${theme.accentLight};
+                pointer-events: none;
+            }
+            .lt-catalog-search {
+                width: 100%;
+                box-sizing: border-box;
+                padding: 9px 12px 9px 36px;
+                background: rgba(12, 10, 20, 0.68);
+                border: 1px solid rgba(${rgbString}, 0.75);
+                border-radius: ${ds.radius.md};
+                color: ${theme.text};
+                font-size: 13px;
+                font-family: inherit;
+                line-height: 1.4;
+                transition: border-color ${ds.transition}, box-shadow ${ds.transition};
+            }
+            .lt-catalog-search::placeholder {
+                color: #b8c2d4;
+                opacity: 1;
+            }
+            .lt-catalog-search:focus {
+                outline: none;
+                border-color: ${theme.accentLight};
+                box-shadow: 0 0 0 3px rgba(${rgbString}, 0.26);
+            }
+            .lt-catalog-filters {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 8px;
+                align-items: center;
+            }
+            .lt-catalog-filter-pill {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                padding: 6px 12px;
+                border-radius: ${ds.radius.pill};
+                background: rgba(${rgbString}, 0.08);
+                border: 1px solid rgba(${rgbString}, 0.75);
+                color: ${theme.textSecondary};
+                font-family: inherit;
+                font-size: 12px;
+                font-weight: 600;
+                line-height: 1.3;
+                cursor: pointer;
+                -webkit-appearance: none;
+                appearance: none;
+                transition: background ${ds.transition}, border-color ${ds.transition}, color ${ds.transition};
+            }
+            .lt-catalog-filter-pill:hover {
+                background: rgba(${rgbString}, 0.18);
+                border-color: ${theme.accentLight};
+                color: ${theme.text};
+            }
+            .lt-catalog-filter-pill[aria-pressed="true"] {
+                background: ${theme.accent};
+                border-color: ${theme.accentLight};
+                color: ${theme.bgPrimary};
+                font-weight: 700;
+            }
+            .lt-catalog-list {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                max-height: min(380px, 52vh);
+                overflow-y: auto;
+                padding: 10px;
+                border: 1px solid rgba(${rgbString}, 0.24);
+                border-radius: ${ds.radius.lg};
+                background: rgba(12, 10, 20, 0.45);
+            }
+            .lt-catalog-item {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                padding: 12px 14px;
+                background: rgba(${rgbString}, 0.07);
+                border: 1px solid rgba(${rgbString}, 0.22);
+                border-radius: ${ds.radius.md};
+                transition: background ${ds.transition}, border-color ${ds.transition};
+            }
+            .lt-catalog-item:hover {
+                background: rgba(${rgbString}, 0.13);
+                border-color: rgba(${rgbString}, 0.55);
+            }
+            .lt-catalog-row-top {
+                display: flex;
+                align-items: flex-start;
+                justify-content: space-between;
+                gap: 12px;
+                flex-wrap: wrap;
+            }
+            .lt-catalog-info {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                min-width: 0;
+                flex: 1;
+            }
+            .lt-catalog-name {
+                font-size: 14px;
+                font-weight: 600;
+                color: ${theme.text};
+                line-height: 1.35;
+                word-break: break-word;
+            }
+            .lt-catalog-meta-row {
+                display: flex;
+                flex-wrap: wrap;
+                align-items: center;
+                gap: 8px;
+                font-size: 12px;
+                color: ${theme.textSecondary};
+                font-variant-numeric: tabular-nums;
+            }
+            .lt-catalog-badge {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 2px 8px;
+                border-radius: ${ds.radius.pill};
+                font-size: 11px;
+                font-weight: 600;
+                line-height: 1.4;
+            }
+            .lt-catalog-badge.is-complete {
+                background: rgba(74, 222, 128, 0.12);
+                border: 1px solid rgba(74, 222, 128, 0.55);
+                color: ${ds.status.success};
+            }
+            .lt-catalog-badge.is-lua-only {
+                background: rgba(251, 191, 36, 0.12);
+                border: 1px solid rgba(251, 191, 36, 0.60);
+                color: ${ds.status.warning};
+            }
+            .lt-catalog-actions {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                flex-shrink: 0;
+                flex-wrap: wrap;
+            }
+            .lt-catalog-store-link {
+                display: inline-flex;
+                align-items: center;
+                gap: 5px;
+                padding: 6px 10px;
+                border-radius: ${ds.radius.sm};
+                background: rgba(${rgbString}, 0.08);
+                border: 1px solid rgba(${rgbString}, 0.75);
+                color: ${theme.accentLight};
+                font-size: 12px;
+                font-weight: 600;
+                line-height: 1.4;
+                text-decoration: none;
+                cursor: pointer;
+                transition: background ${ds.transition}, border-color ${ds.transition}, color ${ds.transition};
+            }
+            .lt-catalog-store-link:hover {
+                background: rgba(${rgbString}, 0.18);
+                border-color: ${theme.accentLight};
+                color: ${theme.text};
+            }
+            .lt-catalog-install-btn {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 6px;
+                padding: 6px 14px;
+                border-radius: ${ds.radius.sm};
+                background: ${theme.gradient};
+                border: 1px solid ${theme.borderHover};
+                color: ${theme.bgPrimary};
+                font-family: inherit;
+                font-size: 12px;
+                font-weight: 700;
+                line-height: 1.4;
+                cursor: pointer;
+                -webkit-appearance: none;
+                appearance: none;
+                transition: background ${ds.transition}, border-color ${ds.transition}, color ${ds.transition}, box-shadow ${ds.transition};
+            }
+            .lt-catalog-install-btn:hover:not(:disabled) {
+                background: ${theme.gradientLight};
+                box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28), 0 0 12px rgba(${rgbString}, 0.28);
+            }
+            .lt-catalog-install-btn.is-loading {
+                background: rgba(${rgbString}, 0.16);
+                border-color: rgba(${rgbString}, 0.75);
+                color: ${theme.text};
+                opacity: 1;
+                cursor: wait;
+            }
+            .lt-catalog-install-btn.is-done {
+                background: rgba(74, 222, 128, 0.12);
+                border-color: rgba(74, 222, 128, 0.55);
+                color: ${ds.status.success};
+                opacity: 1;
+                cursor: default;
+            }
+            .lt-catalog-install-btn:disabled:not(.is-loading):not(.is-done) {
+                opacity: 0.62;
+                cursor: not-allowed;
+            }
+            .lt-catalog-row-feedback {
+                display: none;
+                flex-direction: column;
+                gap: 3px;
+                padding: 8px 10px;
+                border-radius: ${ds.radius.sm};
+                font-size: 12px;
+                line-height: 1.45;
+            }
+            .lt-catalog-row-feedback.is-success {
+                display: flex;
+                background: rgba(74, 222, 128, 0.12);
+                border: 1px solid rgba(74, 222, 128, 0.55);
+                color: ${ds.status.success};
+            }
+            .lt-catalog-row-feedback.is-error {
+                display: flex;
+                background: rgba(248, 113, 113, 0.12);
+                border: 1px solid rgba(248, 113, 113, 0.80);
+                color: #fca5a5;
+            }
+            .lt-catalog-restart-hint {
+                color: ${theme.textSecondary};
+                font-size: 11.5px;
+            }
+            .lt-catalog-empty {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                text-align: center;
+                padding: 24px 14px;
+                color: ${theme.textSecondary};
+                font-size: 13px;
+                line-height: 1.5;
+            }
+
             /* Prefer overlay-scoped select rules */
             .luatools-settings-overlay select,
             .luatools-overlay select,
@@ -2690,6 +3185,7 @@
                 .luatools-settings-overlay,
                 .luatools-overlay,
                 .luatools-loadedapps-overlay,
+                .luatools-backup-catalog-overlay,
                 .luatools-alert-overlay,
                 .luatools-confirm-overlay
             ) :is(a, button, input, select, [tabindex]):focus-visible {
@@ -2703,6 +3199,7 @@
                 .luatools-settings-overlay,
                 .luatools-overlay,
                 .luatools-loadedapps-overlay,
+                .luatools-backup-catalog-overlay,
                 .luatools-alert-overlay,
                 .luatools-confirm-overlay {
                     animation: fadeIn 0.16s ease-out;
@@ -2723,7 +3220,8 @@
                 .lt-icon-btn:hover,
                 .lt-card-btn:hover,
                 .lt-danger-btn:hover,
-                .lt-backup-card:hover:not(:disabled) {
+                .lt-backup-card:hover:not(:disabled),
+                .lt-catalog-store-link:hover {
                     transform: translateY(-1px);
                 }
                 .luatools-btn:active:not([data-disabled="1"]),
@@ -2731,7 +3229,9 @@
                 .lt-card-btn:active,
                 .lt-danger-btn:active,
                 .luatools-api-item.is-clickable:active,
-                .lt-backup-card:active:not(:disabled) {
+                .lt-backup-card:active:not(:disabled),
+                .lt-catalog-filter-pill:active,
+                .lt-catalog-install-btn:active:not(:disabled) {
                     transform: translateY(0) scale(0.98);
                 }
                 .lt-card-btn:hover .lt-icon {
@@ -2748,6 +3248,7 @@
                     .luatools-settings-overlay,
                     .luatools-overlay,
                     .luatools-loadedapps-overlay,
+                    .luatools-backup-catalog-overlay,
                     .luatools-alert-overlay,
                     .luatools-confirm-overlay,
                     #luatools-gamepad-hint
@@ -2756,6 +3257,7 @@
                     .luatools-settings-overlay,
                     .luatools-overlay,
                     .luatools-loadedapps-overlay,
+                    .luatools-backup-catalog-overlay,
                     .luatools-alert-overlay,
                     .luatools-confirm-overlay
                 ) * {
@@ -2818,6 +3320,7 @@
       settingsMenuPending
     )
       return;
+    const menuOpener = document.activeElement;
     settingsMenuPending = true;
     ensureTranslationsLoaded(false)
       .catch(function () {
@@ -2830,6 +3333,8 @@
         try {
           const d = document.querySelector(".luatools-overlay");
           if (d) d.remove();
+          const bc = document.querySelector(".luatools-backup-catalog-overlay");
+          if (bc) bc.remove();
         } catch (_) {}
         ensureLuaToolsStyles();
 
@@ -2982,6 +3487,15 @@
         );
         cardGrid.appendChild(checkBtn);
 
+        const backupCatalogBtn = createCardButton(
+          "lt-settings-backup-catalog",
+          "menu.localBackup",
+          "Local backup ({count})",
+          "archive",
+        );
+        backupCatalogBtn.style.display = "none";
+        cardGrid.appendChild(backupCatalogBtn);
+
         container.appendChild(cardGrid);
 
         body.appendChild(container);
@@ -3022,6 +3536,46 @@
             });
           });
         }
+
+        const applyBackupCatalogEntry = function (idx) {
+          if (!overlay.isConnected) return;
+          if (idx && idx.enabled === true && Array.isArray(idx.games)) {
+            const labelText = t(
+              "menu.localBackup",
+              "Local backup ({count})",
+            ).replace("{count}", String(idx.games.length));
+            backupCatalogBtn.replaceChildren(
+              ltIcon("archive", "", 22),
+              ltLabel(labelText, "text-align:center;line-height:1.3;"),
+            );
+            backupCatalogBtn.style.display = "";
+            if (window.GamepadNav) window.GamepadNav.scanElements();
+          } else {
+            backupCatalogBtn.style.display = "none";
+          }
+        };
+
+        if (
+          backupState.index &&
+          backupState.index.enabled === true &&
+          Date.now() - backupState.index.fetchedAt < BACKUP_INDEX_TTL_MS
+        ) {
+          applyBackupCatalogEntry(backupState.index);
+        } else {
+          fetchBackupIndex(false).then(applyBackupCatalogEntry);
+        }
+
+        backupCatalogBtn.addEventListener("click", function (e) {
+          e.preventDefault();
+          const focusTarget =
+            menuOpener && menuOpener.isConnected
+              ? menuOpener
+              : document.querySelector(".luatools-header-button");
+          try {
+            overlay.remove();
+          } catch (_) {}
+          showBackupCatalogPopup(focusTarget);
+        });
 
         if (discordBtn) {
           discordBtn.addEventListener("click", function (e) {
@@ -3330,6 +3884,748 @@
 
   let settingsMenuPending = false;
 
+  function createCopyAppIdPill(appid) {
+    // Click/Enter/A copies the bare number; the label flashes "Copied!" for ~1.5 s.
+    const pillText = "AppID " + appid;
+    const appidPill = document.createElement("button");
+    appidPill.type = "button";
+    appidPill.className = "lt-appid-pill";
+    appidPill.textContent = pillText;
+    appidPill.title = t("appid.copy.title", "Click to copy");
+    const pillAria = t("appid.copy.aria", "Copy AppID {appid}").replace(
+      "{appid}",
+      String(appid),
+    );
+    appidPill.setAttribute("aria-label", pillAria);
+    let pillTimer = null;
+    appidPill.onclick = function () {
+      ltCopyText(String(appid)).then(function (ok) {
+        clearTimeout(pillTimer);
+        if (appidPill.offsetWidth) {
+          appidPill.style.minWidth = appidPill.offsetWidth + "px"; // no layout jump on swap
+        }
+        appidPill.classList.toggle("is-copied", ok);
+        const feedback = ok
+          ? t("appid.copy.done", "Copied!")
+          : t("appid.copy.failed", "Copy failed");
+        appidPill.textContent = feedback;
+        appidPill.setAttribute("aria-label", feedback); // aria-label wins over text — swap it too
+        pillTimer = setTimeout(function () {
+          appidPill.classList.remove("is-copied");
+          appidPill.textContent = pillText;
+          appidPill.setAttribute("aria-label", pillAria);
+          appidPill.style.minWidth = "";
+        }, 1500);
+      });
+    };
+    return appidPill;
+  }
+
+  function showBackupCatalogPopup(openerEl) {
+    if (document.querySelector(".luatools-backup-catalog-overlay")) return;
+    const opener = openerEl || document.activeElement;
+    try {
+      const d = document.querySelector(".luatools-overlay");
+      if (d) d.remove();
+      const s = document.querySelector(".luatools-settings-overlay");
+      if (s) s.remove();
+    } catch (_) {}
+    ensureLuaToolsStyles();
+
+    const colors = getThemeColors();
+    const overlay = document.createElement("div");
+    overlay.className = "luatools-backup-catalog-overlay";
+
+    const modal = document.createElement("div");
+    modal.className = "lt-modal";
+    modal.style.setProperty("--lt-modal-w", "560px");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-labelledby", "lt-backup-catalog-title");
+
+    const header = document.createElement("div");
+    header.className = "lt-modal-header";
+
+    const headerMain = document.createElement("div");
+    headerMain.className = "lt-catalog-header-main";
+
+    const title = document.createElement("div");
+    title.id = "lt-backup-catalog-title";
+    title.className = "lt-modal-title";
+    const initialCount =
+      backupState.index &&
+      backupState.index.enabled === true &&
+      Array.isArray(backupState.index.games)
+        ? backupState.index.games.length
+        : 0;
+    const titleLabel = ltLabel(
+      t("backup.catalog.title", "Local backup ({count})").replace(
+        "{count}",
+        String(initialCount),
+      ),
+    );
+    title.replaceChildren(
+      ltIcon("archive", "color:" + colors.accent + ";", 20),
+      titleLabel,
+    );
+
+    const subtitle = document.createElement("div");
+    subtitle.className = "lt-catalog-subtitle";
+    subtitle.textContent = t("backup.catalog.noUpdateDate", "Local manifest vault");
+
+    headerMain.appendChild(title);
+    headerMain.appendChild(subtitle);
+
+    const iconRow = document.createElement("div");
+    iconRow.className = "lt-icon-row";
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.className = "lt-icon-btn lt-catalog-refresh-btn";
+    const refreshLabel = t("backup.catalog.refresh", "Refresh list");
+    refreshBtn.title = refreshLabel;
+    refreshBtn.setAttribute("aria-label", refreshLabel);
+    refreshBtn.replaceChildren(ltIcon("refresh", "", 17));
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "lt-icon-btn lt-catalog-close-btn";
+    closeBtn.title = lt("Close");
+    closeBtn.setAttribute("aria-label", lt("Close"));
+    closeBtn.replaceChildren(ltIcon("close", "", 16));
+
+    iconRow.appendChild(refreshBtn);
+    iconRow.appendChild(closeBtn);
+    header.appendChild(headerMain);
+    header.appendChild(iconRow);
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "lt-catalog-toolbar";
+
+    const searchWrap = document.createElement("div");
+    searchWrap.className = "lt-catalog-search-wrap";
+    const searchIcon = ltIcon("search", "", 15);
+    searchIcon.classList.add("lt-catalog-search-icon");
+
+    const searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.className = "lt-catalog-search";
+    searchInput.placeholder = t(
+      "backup.catalog.searchPlaceholder",
+      "Search by name or AppID…",
+    );
+    searchInput.setAttribute(
+      "aria-label",
+      t("backup.catalog.searchAria", "Search games in local backup"),
+    );
+    searchInput.autocomplete = "off";
+    searchInput.spellcheck = false;
+    searchWrap.appendChild(searchIcon);
+    searchWrap.appendChild(searchInput);
+
+    const filtersRow = document.createElement("div");
+    filtersRow.className = "lt-catalog-filters";
+    filtersRow.setAttribute("role", "group");
+
+    let activeFilter = "all";
+    const filterSpecs = [
+      { id: "all", key: "backup.catalog.filterAll", fallback: "All" },
+      {
+        id: "complete",
+        key: "backup.catalog.filterComplete",
+        fallback: "Complete",
+      },
+      {
+        id: "luaOnly",
+        key: "backup.catalog.filterLuaOnly",
+        fallback: ".lua only",
+      },
+    ];
+    const filterButtons = [];
+    filterSpecs.forEach(function (spec) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "lt-catalog-filter-pill";
+      btn.dataset.filter = spec.id;
+      btn.setAttribute("aria-pressed", spec.id === activeFilter ? "true" : "false");
+      btn.textContent = t(spec.key, spec.fallback);
+      filtersRow.appendChild(btn);
+      filterButtons.push(btn);
+    });
+
+    toolbar.appendChild(searchWrap);
+    toolbar.appendChild(filtersRow);
+
+    const listEl = document.createElement("div");
+    listEl.className = "lt-catalog-list";
+    listEl.setAttribute("role", "list");
+
+    modal.appendChild(header);
+    modal.appendChild(toolbar);
+    modal.appendChild(listEl);
+    overlay.appendChild(modal);
+
+    let catalogGames = [];
+    let catalogLoaded = false;
+    let catalogEnabled = true;
+    let catalogError = false;
+    let loadSeq = 0;
+    const rowStates = Object.create(null);
+    let rowRefs = Object.create(null);
+
+    const overlayAlive = function () {
+      return !!overlay.isConnected;
+    };
+
+    function applyRowFeedback(feedbackEl, st) {
+      if (!feedbackEl) return;
+      feedbackEl.classList.remove("is-success", "is-error");
+      if (!st || (st.status !== "success" && st.status !== "error")) {
+        feedbackEl.replaceChildren();
+        return;
+      }
+      if (st.status === "success") {
+        feedbackEl.classList.add("is-success");
+        const msgEl = document.createElement("div");
+        msgEl.textContent = st.message;
+        const hintEl = document.createElement("div");
+        hintEl.className = "lt-catalog-restart-hint";
+        hintEl.textContent = t(
+          "backup.catalog.restartHint",
+          "Restart Steam to load the game in your library.",
+        );
+        feedbackEl.replaceChildren(msgEl, hintEl);
+      } else {
+        feedbackEl.classList.add("is-error");
+        const errEl = document.createElement("div");
+        errEl.textContent = st.message;
+        feedbackEl.replaceChildren(errEl);
+      }
+    }
+
+    function syncInstallButtons() {
+      const btns = listEl.querySelectorAll(".lt-catalog-install-btn");
+      const isAnyRestoring = backupState.catalogRestoringAppId !== null;
+      for (let i = 0; i < btns.length; i++) {
+        const btn = btns[i];
+        const rawId = btn.dataset ? btn.dataset.appid : "";
+        const rowAppId = rawId ? parseInt(rawId, 10) : NaN;
+        const valid = Number.isInteger(rowAppId) && rowAppId > 0;
+        const key = valid ? String(rowAppId) : "";
+        const st = key ? rowStates[key] : null;
+        const isThisLoading =
+          (st && st.status === "loading") ||
+          (valid && backupState.catalogRestoringAppId === rowAppId);
+        const isDone = !!(st && st.status === "success");
+
+        btn.classList.toggle("is-loading", !!isThisLoading);
+        btn.classList.toggle("is-done", !!isDone);
+        btn.disabled = !valid || isAnyRestoring || isDone;
+
+        if (isThisLoading) {
+          btn.replaceChildren(
+            ltIcon("spinner", "", 13),
+            ltLabel(t("backup.catalog.installing", "Restoring…")),
+          );
+        } else if (isDone) {
+          btn.replaceChildren(
+            ltIcon("check", "", 13),
+            ltLabel(t("backup.catalog.installed", "Installed")),
+          );
+        } else {
+          btn.replaceChildren(
+            ltIcon("archive", "", 13),
+            ltLabel(t("backup.catalog.install", "Install")),
+          );
+        }
+      }
+    }
+
+    overlay._ltSyncAfterRestore = function (appId, ok, message) {
+      if (!overlayAlive()) return;
+      if (Number.isInteger(appId) && appId > 0) {
+        const key = String(appId);
+        rowStates[key] = {
+          status: ok ? "success" : "error",
+          message: message || "",
+        };
+        if (rowRefs[key] && rowRefs[key].feedback) {
+          applyRowFeedback(rowRefs[key].feedback, rowStates[key]);
+        }
+      }
+      syncInstallButtons();
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+    };
+
+    function triggerCatalogInstall(game) {
+      const appId = game.appId;
+      if (!Number.isInteger(appId) || appId <= 0) return;
+      if (backupState.catalogRestoringAppId !== null) return;
+      const key = String(appId);
+      if (rowStates[key] && rowStates[key].status === "success") return;
+
+      backupState.catalogRestoringAppId = appId;
+      rowStates[key] = { status: "loading", message: "" };
+      if (rowRefs[key] && rowRefs[key].feedback) {
+        applyRowFeedback(rowRefs[key].feedback, rowStates[key]);
+      }
+      syncInstallButtons();
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+
+      const finishRestore = function (ok, message) {
+        if (backupState.catalogRestoringAppId === appId) {
+          backupState.catalogRestoringAppId = null;
+        }
+        if (ok) {
+          invalidateBackupCache(appId);
+          syncStorePageAfterInstall(appId);
+        }
+        if (!overlayAlive()) {
+          const nextOverlay = document.querySelector(
+            ".luatools-backup-catalog-overlay",
+          );
+          if (
+            nextOverlay &&
+            typeof nextOverlay._ltSyncAfterRestore === "function"
+          ) {
+            nextOverlay._ltSyncAfterRestore(appId, ok, message);
+          }
+          return;
+        }
+        rowStates[key] = {
+          status: ok ? "success" : "error",
+          message: message || "",
+        };
+        if (rowRefs[key] && rowRefs[key].feedback) {
+          applyRowFeedback(rowRefs[key].feedback, rowStates[key]);
+        }
+        syncInstallButtons();
+        if (window.GamepadNav) window.GamepadNav.scanElements();
+      };
+
+      ltBridgeCallRaw("InstallFromBackup", { appid: appId }).then(function (res) {
+        if (!res.timedOut && res.payload && res.payload.success === false) {
+          finishRestore(false, mapBackupInstallError(res.payload.error));
+          return;
+        }
+
+        if (
+          !res.timedOut &&
+          res.payload &&
+          res.payload.success === true &&
+          typeof res.payload.luaInstalled === "boolean"
+        ) {
+          if (res.payload.luaInstalled === true) {
+            finishRestore(
+              true,
+              formatBackupSuccessText(Number(res.payload.manifestCount) || 0),
+            );
+          } else {
+            finishRestore(
+              false,
+              t(
+                "backup.error.generic",
+                "Failed to restore game from local backup. Try again or reopen this window to choose a download source.",
+              ),
+            );
+          }
+          return;
+        }
+
+        const isTimedOutShape =
+          res.timedOut ||
+          (res.payload &&
+            res.payload.success === true &&
+            typeof res.payload.luaInstalled !== "boolean");
+
+        ltBridgeCallRaw("HasLuaToolsForApp", { appid: appId }).then(function (
+          chk,
+        ) {
+          if (
+            !chk.timedOut &&
+            chk.payload &&
+            chk.payload.success === true &&
+            chk.payload.exists === true
+          ) {
+            finishRestore(
+              true,
+              formatBackupSuccessText(game.hasManifests ? game.manifestCount : 0),
+            );
+          } else {
+            finishRestore(
+              false,
+              isTimedOutShape
+                ? t(
+                    "backup.error.timeout",
+                    "Backup restore timed out. Check the LuaTools app and try again.",
+                  )
+                : t(
+                    "backup.error.generic",
+                    "Failed to restore game from local backup. Try again or reopen this window to choose a download source.",
+                  ),
+            );
+          }
+        });
+      });
+    }
+
+    function renderEmpty(iconName, text, color) {
+      const empty = document.createElement("div");
+      empty.className = "lt-catalog-empty";
+      empty.replaceChildren(
+        ltIcon(iconName, color ? "color:" + color + ";" : "", 16),
+        ltLabel(text),
+      );
+      listEl.replaceChildren(empty);
+    }
+
+    function renderList() {
+      rowRefs = Object.create(null);
+      if (!catalogLoaded && !catalogError) {
+        renderEmpty(
+          "spinner",
+          t("backup.catalog.loading", "Loading backup catalog…"),
+          colors.accentLight,
+        );
+        return;
+      }
+      if (catalogError && catalogGames.length === 0) {
+        renderEmpty(
+          "error",
+          t("backup.catalog.loadError", "Could not load the local backup catalog."),
+          LT_DESIGN.status.danger,
+        );
+        return;
+      }
+      if (!catalogEnabled) {
+        renderEmpty(
+          "info",
+          t(
+            "backup.error.disabled",
+            "Local backup is disabled in LuaTools settings.",
+          ),
+          colors.accentLight,
+        );
+        return;
+      }
+      if (catalogGames.length === 0) {
+        renderEmpty(
+          "archive",
+          t(
+            "backup.catalog.emptyVault",
+            "No games saved in the local backup vault yet.",
+          ),
+          colors.accentLight,
+        );
+        return;
+      }
+
+      const query = normalizeSearchText(searchInput.value);
+      const filtered = [];
+      for (let i = 0; i < catalogGames.length; i++) {
+        const g = catalogGames[i];
+        if (activeFilter === "complete" && !g.hasManifests) continue;
+        if (activeFilter === "luaOnly" && g.hasManifests) continue;
+        if (query) {
+          const nameHit = normalizeSearchText(g.displayName).includes(query);
+          const idHit =
+            g.appId !== null && String(g.appId).includes(query);
+          if (!nameHit && !idHit) continue;
+        }
+        filtered.push(g);
+      }
+
+      if (filtered.length === 0) {
+        renderEmpty(
+          "search",
+          t(
+            "backup.catalog.emptyFilter",
+            "No games match the current search or filter.",
+          ),
+          colors.accentLight,
+        );
+        return;
+      }
+
+      const nodes = [];
+      for (let i = 0; i < filtered.length; i++) {
+        const game = filtered[i];
+        const validAppId =
+          Number.isInteger(game.appId) && game.appId > 0 ? game.appId : null;
+
+        const item = document.createElement("div");
+        item.className = "lt-catalog-item";
+        item.setAttribute("role", "listitem");
+
+        const rowTop = document.createElement("div");
+        rowTop.className = "lt-catalog-row-top";
+
+        const info = document.createElement("div");
+        info.className = "lt-catalog-info";
+
+        const nameEl = document.createElement("div");
+        nameEl.className = "lt-catalog-name";
+        nameEl.textContent = game.displayName;
+        info.appendChild(nameEl);
+
+        const metaRow = document.createElement("div");
+        metaRow.className = "lt-catalog-meta-row";
+        if (validAppId) {
+          metaRow.appendChild(createCopyAppIdPill(validAppId));
+        }
+
+        const badge = document.createElement("span");
+        badge.className =
+          "lt-catalog-badge " +
+          (game.hasManifests ? "is-complete" : "is-lua-only");
+        if (game.hasManifests) {
+          badge.textContent = formatBackupManifestCount(game.manifestCount);
+        } else {
+          badge.replaceChildren(
+            ltIcon("shield-alert", "", 12),
+            ltLabel(t("backup.catalog.badgeLuaOnly", "Lua only")),
+          );
+        }
+        metaRow.appendChild(badge);
+
+        if (game.updatedAtUtc) {
+          const dateStr = formatBackupDate(game.updatedAtUtc);
+          if (dateStr) metaRow.appendChild(ltLabel(dateStr));
+        }
+
+        info.appendChild(metaRow);
+
+        const actions = document.createElement("div");
+        actions.className = "lt-catalog-actions";
+
+        if (validAppId) {
+          const storeUrl =
+            "https://store.steampowered.com/app/" + validAppId + "/";
+          const storeLink = document.createElement("a");
+          storeLink.className = "lt-catalog-store-link";
+          storeLink.href = storeUrl;
+          storeLink.setAttribute("rel", "noopener noreferrer");
+          storeLink.setAttribute(
+            "aria-label",
+            t(
+              "backup.catalog.openStoreAria",
+              "Open Steam Store page for {name}",
+            ).replace("{name}", game.displayName),
+          );
+          storeLink.replaceChildren(
+            ltIcon("external", "", 13),
+            ltLabel(t("backup.catalog.openStore", "Store Page")),
+          );
+          storeLink.onclick = function (e) {
+            e.preventDefault();
+            cleanup();
+            try {
+              window.location.href = storeUrl;
+            } catch (_) {}
+          };
+          actions.appendChild(storeLink);
+        }
+
+        const installBtn = document.createElement("button");
+        installBtn.type = "button";
+        installBtn.className = "lt-catalog-install-btn";
+        if (validAppId) {
+          installBtn.dataset.appid = String(validAppId);
+        }
+        installBtn.onclick = function () {
+          triggerCatalogInstall(game);
+        };
+        actions.appendChild(installBtn);
+
+        rowTop.appendChild(info);
+        rowTop.appendChild(actions);
+
+        const feedbackEl = document.createElement("div");
+        feedbackEl.className = "lt-catalog-row-feedback";
+        feedbackEl.setAttribute("role", "status");
+        feedbackEl.setAttribute("aria-live", "polite");
+
+        if (validAppId) {
+          const key = String(validAppId);
+          rowRefs[key] = { feedback: feedbackEl };
+          applyRowFeedback(feedbackEl, rowStates[key]);
+        }
+
+        item.appendChild(rowTop);
+        item.appendChild(feedbackEl);
+        nodes.push(item);
+      }
+
+      listEl.replaceChildren(...nodes);
+      syncInstallButtons();
+    }
+
+    function applyIndexPayload(idx) {
+      if (idx && idx.enabled === true && Array.isArray(idx.games)) {
+        catalogLoaded = true;
+        catalogEnabled = true;
+        catalogError = false;
+        catalogGames = idx.games;
+        titleLabel.textContent = t(
+          "backup.catalog.title",
+          "Local backup ({count})",
+        ).replace("{count}", String(catalogGames.length));
+        const formatted = idx.updatedAtUtc
+          ? formatBackupDate(idx.updatedAtUtc)
+          : "";
+        subtitle.textContent = formatted
+          ? t("backup.catalog.updated", "Index updated {date}").replace(
+              "{date}",
+              formatted,
+            )
+          : t("backup.catalog.noUpdateDate", "Local manifest vault");
+      } else if (idx && idx.enabled === false) {
+        catalogLoaded = true;
+        catalogEnabled = false;
+        catalogError = false;
+        catalogGames = [];
+        titleLabel.textContent = t(
+          "backup.catalog.title",
+          "Local backup ({count})",
+        ).replace("{count}", "0");
+        subtitle.textContent = t(
+          "backup.error.disabled",
+          "Local backup is disabled in LuaTools settings.",
+        );
+      } else {
+        catalogError = true;
+        if (catalogGames.length > 0) {
+          subtitle.textContent = t(
+            "backup.catalog.loadError",
+            "Could not load the local backup catalog.",
+          );
+        }
+      }
+      renderList();
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+    }
+
+    function setRefreshLoading(loading) {
+      refreshBtn.disabled = !!loading;
+      refreshBtn.setAttribute("aria-busy", loading ? "true" : "false");
+      const lbl = loading
+        ? t("backup.catalog.refreshing", "Refreshing…")
+        : t("backup.catalog.refresh", "Refresh list");
+      refreshBtn.title = lbl;
+      refreshBtn.setAttribute("aria-label", lbl);
+      refreshBtn.replaceChildren(
+        ltIcon(loading ? "spinner" : "refresh", "", 17),
+      );
+    }
+
+    function loadCatalog(forceRefresh) {
+      const seq = ++loadSeq;
+      setRefreshLoading(true);
+      if (!catalogLoaded) renderList();
+      fetchBackupIndex(!!forceRefresh)
+        .then(function (idx) {
+          if (!overlayAlive() || seq !== loadSeq) return;
+          setRefreshLoading(false);
+          applyIndexPayload(idx);
+        })
+        .catch(function () {
+          if (!overlayAlive() || seq !== loadSeq) return;
+          setRefreshLoading(false);
+          applyIndexPayload(null);
+        });
+    }
+
+    function cleanup() {
+      document.removeEventListener("keydown", onEscape);
+      if (overlay.isConnected) overlay.remove();
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+      try {
+        if (
+          opener &&
+          opener.isConnected &&
+          typeof opener.focus === "function"
+        ) {
+          opener.focus();
+        }
+      } catch (_) {}
+    }
+
+    function onEscape(e) {
+      if (!overlay.isConnected) {
+        document.removeEventListener("keydown", onEscape);
+        return;
+      }
+      if (
+        document.querySelector(
+          ".luatools-alert-overlay, .luatools-confirm-overlay",
+        )
+      ) {
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        cleanup();
+      }
+    }
+
+    refreshBtn.addEventListener("click", function (e) {
+      e.preventDefault();
+      loadCatalog(true);
+    });
+    closeBtn.addEventListener("click", function (e) {
+      e.preventDefault();
+      cleanup();
+    });
+    overlay.addEventListener("click", function (e) {
+      if (e.target === overlay) cleanup();
+    });
+
+    searchInput.addEventListener("input", function () {
+      renderList();
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+    });
+    searchInput.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape") e.stopPropagation();
+    });
+
+    filterButtons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const nextFilter = btn.dataset.filter;
+        if (!nextFilter || nextFilter === activeFilter) return;
+        activeFilter = nextFilter;
+        filterButtons.forEach(function (other) {
+          other.setAttribute(
+            "aria-pressed",
+            other.dataset.filter === activeFilter ? "true" : "false",
+          );
+        });
+        renderList();
+        if (window.GamepadNav) window.GamepadNav.scanElements();
+      });
+    });
+
+    document.body.appendChild(overlay);
+    document.addEventListener("keydown", onEscape);
+
+    if (
+      backupState.index &&
+      backupState.index.enabled === true &&
+      Date.now() - backupState.index.fetchedAt < BACKUP_INDEX_TTL_MS
+    ) {
+      applyIndexPayload(backupState.index);
+    } else {
+      loadCatalog(false);
+    }
+
+    try {
+      searchInput.focus({ preventScroll: true });
+    } catch (_) {}
+
+    setTimeout(function () {
+      if (window.GamepadNav) window.GamepadNav.scanElements();
+    }, 150);
+  }
+
   // Helper: show download source picker & progress modal
   function showTestPopup(appid) {
     // Avoid duplicates
@@ -3368,35 +4664,7 @@
     header.className = "lt-modal-header";
     header.appendChild(title);
     if (Number.isInteger(appid)) {
-      // Click/Enter/A copies the bare number; the label flashes "Copied!" for ~1.5 s.
-      const pillText = "AppID " + appid;
-      const appidPill = document.createElement("button");
-      appidPill.type = "button";
-      appidPill.className = "lt-appid-pill";
-      appidPill.textContent = pillText;
-      appidPill.title = t("appid.copy.title", "Click to copy");
-      const pillAria = t("appid.copy.aria", "Copy AppID {appid}").replace("{appid}", String(appid));
-      appidPill.setAttribute("aria-label", pillAria);
-      let pillTimer = null;
-      appidPill.onclick = function () {
-        ltCopyText(String(appid)).then(function (ok) {
-          clearTimeout(pillTimer);
-          appidPill.style.minWidth = appidPill.offsetWidth + "px"; // no layout jump on swap
-          appidPill.classList.toggle("is-copied", ok);
-          const feedback = ok
-            ? t("appid.copy.done", "Copied!")
-            : t("appid.copy.failed", "Copy failed");
-          appidPill.textContent = feedback;
-          appidPill.setAttribute("aria-label", feedback); // aria-label wins over text — swap it too
-          pillTimer = setTimeout(function () {
-            appidPill.classList.remove("is-copied");
-            appidPill.textContent = pillText;
-            appidPill.setAttribute("aria-label", pillAria);
-            appidPill.style.minWidth = "";
-          }, 1500);
-        });
-      };
-      header.appendChild(appidPill);
+      header.appendChild(createCopyAppIdPill(appid));
     }
 
     // Denuvo callout — shown before the user picks a source, i.e. before confirming the add.
@@ -3659,6 +4927,16 @@
       while (list2 && list2.length > 0) {
         try {
           list2[0].remove();
+        } catch (_) {
+          break;
+        }
+      }
+      var list3 = document.getElementsByClassName(
+        "luatools-backup-catalog-overlay",
+      );
+      while (list3 && list3.length > 0) {
+        try {
+          list3[0].remove();
         } catch (_) {
           break;
         }
@@ -4543,6 +5821,12 @@
                         appendBackupPill(pillsContainer);
                       }
                       pillsContainer.dataset.backup = "true";
+                      pillsContainer.dataset.content = JSON.stringify({
+                        d: gameData || "untested",
+                        showDenuvo: showDenuvoPill,
+                        hasFixes: hasFixes,
+                        hasBackup: true,
+                      });
                     });
                   }
                 });
