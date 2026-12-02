@@ -903,6 +903,97 @@
       : null;
   }
 
+  function invokeBridgeTracked(bridge, method, args) {
+    const log = bridge && bridge._timedOut;
+    const beforeTimedOut = Array.isArray(log) ? log.slice() : [];
+    const pending = bridge && bridge._pending;
+    const pendingBefore =
+      pending && typeof pending === "object" ? Object.keys(pending) : null;
+    let call;
+    try {
+      call = Promise.resolve(bridge.callServerMethod("luatools", method, args || {}));
+    } catch (e) {
+      call = Promise.reject(e);
+    }
+    let callId = null;
+    if (pendingBefore && pending && typeof pending === "object") {
+      const afterKeys = Object.keys(pending);
+      let found = null;
+      let count = 0;
+      for (let i = 0; i < afterKeys.length; i++) {
+        const k = afterKeys[i];
+        if (
+          pendingBefore.indexOf(k) === -1 &&
+          pending[k] &&
+          pending[k].method === method
+        ) {
+          found = k;
+          count++;
+        }
+      }
+      if (count === 1) callId = found;
+    }
+    return { call, beforeTimedOut, callId };
+  }
+
+  // Detect bridge timeout and consume only this call's entry from window.Millennium._timedOut.
+  // GUI >= v1.8.9: polyfill sets non-enumerable {_timedOut: true, callId} directly on res.
+  // Fallback (< v1.8.9): pairs by callId captured from _pending (never steals another call's timeout
+  // on legitimate {success:true}), falling back to methodName+snapshot only when _pending is absent.
+  function consumeBridgeTimeout(res, methodName, beforeSnapshot, expectedCallId) {
+    const bridge = window.Millennium;
+    const log = bridge && bridge._timedOut;
+
+    if (res && typeof res === "object" && res._timedOut === true) {
+      const targetId =
+        res.callId !== undefined && res.callId !== null
+          ? res.callId
+          : expectedCallId;
+      if (Array.isArray(log) && targetId !== undefined && targetId !== null) {
+        for (let i = 0; i < log.length; i++) {
+          if (log[i] && log[i].id === targetId) {
+            log.splice(i, 1);
+            break;
+          }
+        }
+      }
+      return true;
+    }
+
+    const isBareSuccess = Boolean(
+      res &&
+        typeof res === "object" &&
+        !Array.isArray(res) &&
+        res.success === true &&
+        Object.keys(res).length === 1,
+    );
+    if (!isBareSuccess || !Array.isArray(log)) return false;
+
+    if (expectedCallId !== undefined && expectedCallId !== null) {
+      for (let i = 0; i < log.length; i++) {
+        if (log[i] && log[i].id === expectedCallId) {
+          log.splice(i, 1);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    const hasSnapshot = Array.isArray(beforeSnapshot);
+    for (let i = 0; i < log.length; i++) {
+      const entry = log[i];
+      if (
+        entry &&
+        entry.m === methodName &&
+        (!hasSnapshot || beforeSnapshot.indexOf(entry) === -1)
+      ) {
+        log.splice(i, 1);
+        return true;
+      }
+    }
+    return false;
+  }
+
   function ltBridgeCallRaw(method, args) {
     const bridge = window.Millennium;
     if (!bridge || typeof bridge.callServerMethod !== "function") {
@@ -912,23 +1003,16 @@
         error: new Error("Bridge unavailable"),
       });
     }
-    const log = bridge._timedOut;
-    // Snapshot by identity, not index: the injector drains _timedOut with splice(0).
-    const before = Array.isArray(log) ? log.slice() : [];
-    let call;
-    try {
-      call = Promise.resolve(bridge.callServerMethod("luatools", method, args || {}));
-    } catch (e) {
-      call = Promise.reject(e);
-    }
-    return call
+    const req = invokeBridgeTracked(bridge, method, args);
+    return req.call
       .then(function (res) {
         const payload = typeof res === "string" ? JSON.parse(res) : res;
-        const timedOut =
-          Array.isArray(log) &&
-          log.some(function (x) {
-            return x && x.m === method && before.indexOf(x) === -1;
-          });
+        const timedOut = consumeBridgeTimeout(
+          payload,
+          method,
+          req.beforeTimedOut,
+          req.callId,
+        );
         return { payload, timedOut, error: null };
       })
       .catch(function (err) {
@@ -1720,8 +1804,19 @@
         releaseRun();
         return;
       }
-      window.Millennium.callServerMethod("luatools", "GetLuaToolsAddStatus", { appid })
+      const pollReq = invokeBridgeTracked(
+        window.Millennium,
+        "GetLuaToolsAddStatus",
+        { appid },
+      );
+      pollReq.call
         .then(function (st) {
+          const pollTimedOut = consumeBridgeTimeout(
+            st,
+            "GetLuaToolsAddStatus",
+            pollReq.beforeTimedOut,
+            pollReq.callId,
+          );
           if (finished || backupInstalling) return; // late reply after success/offline/backup — UI is final
           if (typeof st === "string") st = JSON.parse(st);
           if (!overlayAlive()) {
@@ -1729,7 +1824,7 @@
             releaseRun();
             return;
           }
-          if (!st || typeof st !== "object" || Object.keys(st).length <= 1) {
+          if (pollTimedOut || !st || typeof st !== "object" || Object.keys(st).length <= 1) {
             onPollFailure(); // bridge timeout: bare {success:true}
             return;
           }
@@ -5038,28 +5133,20 @@
   }
 
   // Call an app action and tell the user when it didn't happen. The CDP polyfill never rejects
-  // when the desktop app is gone: after ~5 s it resolves a bare {success:true} and records the
-  // call in window.Millennium._timedOut. That record, a rejection and {success:false} all count
-  // as failure → localized alert. Resolves the payload on success, null on failure.
+  // when the desktop app is gone: after ~5 s it resolves {success:true} with non-enumerable
+  // {_timedOut:true, callId} (>= v1.8.9) and logs to window.Millennium._timedOut (< v1.8.9 fallback).
+  // That timeout, a rejection and {success:false} all count as failure → localized alert.
   function ltCallApp(method, args, errorKey, errorFallback) {
-    const bridge = window.Millennium;
-    const log = bridge && bridge._timedOut;
-    // Snapshot by identity, not index: the injector drains _timedOut with splice(0).
-    const before = Array.isArray(log) ? log.slice() : [];
-    let call;
-    try {
-      call = Promise.resolve(bridge.callServerMethod("luatools", method, args || {}));
-    } catch (e) {
-      call = Promise.reject(e);
-    }
-    return call
+    const req = invokeBridgeTracked(window.Millennium, method, args);
+    return req.call
       .then(function (res) {
         const payload = typeof res === "string" ? JSON.parse(res) : res;
-        const timedOut =
-          Array.isArray(log) &&
-          log.some(function (x) {
-            return x && x.m === method && before.indexOf(x) === -1;
-          });
+        const timedOut = consumeBridgeTimeout(
+          payload,
+          method,
+          req.beforeTimedOut,
+          req.callId,
+        );
         if (timedOut || (payload && payload.success === false)) {
           throw new Error(timedOut ? "bridge timeout" : String(payload.error || "failed"));
         }
