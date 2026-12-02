@@ -560,6 +560,11 @@
   if (window.__LuaToolsInjected) return;
   window.__LuaToolsInjected = true;
 
+  // Single source of truth for the plugin version shown in the UI. Must equal "version" in
+  // plugin.json — scripts/package-plugin.ps1 refuses to build the zip when they drift.
+  const LT_PLUGIN_VERSION = "1.7.0";
+  window.__LuaToolsVersion = LT_PLUGIN_VERSION;
+
   // ── Embedded translations (all locales; lazy-parsed per active language) ──
   // Each value is the locale's "strings" map as a JSON string; only the active
   // language is JSON.parse'd (ltGetLocaleStrings). No backend/fetch needed.
@@ -2429,6 +2434,27 @@
                 border-color: rgba(74, 222, 128, 0.45);
             }
 
+            /* Static plugin-version pill in the main menu title (not focusable, no GamepadNav stop).
+               Contrast on the modal (worst case, top of the gradient): text 6.21:1, border 3.61:1. */
+            .lt-version-pill {
+                display: inline-flex;
+                align-items: center;
+                flex-shrink: 0;
+                white-space: nowrap;
+                padding: 2px 10px;
+                border-radius: ${ds.radius.pill};
+                font-size: 12px;
+                font-weight: 600;
+                font-variant-numeric: tabular-nums;
+                letter-spacing: 0;
+                line-height: 1.5;
+                color: ${theme.accentLight};
+                background: rgba(${rgbString}, 0.14);
+                border: 1px solid rgba(${rgbString}, 0.7);
+                cursor: default;
+                user-select: none;
+            }
+
             /* "View fixes" action in the Denuvo callout. Text 5.99:1 (hover 5.01:1) and
                border 3.60:1 (hover 7.11:1) on the callout; focus ring from the shared :focus-visible. */
             .lt-drm-fixes-btn {
@@ -3475,6 +3501,10 @@
         titleText.textContent = t("menu.title", "LuaTools · Menu");
         title.appendChild(titleIcon);
         title.appendChild(titleText);
+        const versionPill = document.createElement("span");
+        versionPill.className = "lt-version-pill";
+        versionPill.textContent = "v" + LT_PLUGIN_VERSION;
+        title.appendChild(versionPill);
 
         const iconButtons = document.createElement("div");
         iconButtons.className = "lt-icon-row";
@@ -5395,9 +5425,10 @@
       headerBtn.type = "button";
       headerBtn.className = "luatools-header-button Focusable";
       headerBtn.tabIndex = 0;
-      headerBtn.title = "LuaTools Settings";
-      headerBtn.setAttribute("data-tooltip-text", "LuaTools Settings");
-      headerBtn.setAttribute("aria-label", "LuaTools Settings");
+      const headerBtnLabel = "LuaTools Amethyst v" + LT_PLUGIN_VERSION + " · Settings";
+      headerBtn.title = headerBtnLabel;
+      headerBtn.setAttribute("data-tooltip-text", headerBtnLabel);
+      headerBtn.setAttribute("aria-label", headerBtnLabel);
 
       const img = document.createElement("img");
       img.style.height = "18px";

@@ -6,6 +6,21 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $zipPath = Join-Path $repoRoot "plugin.zip"
 
+# Trava anti-drift: "version" de plugin.json deve ser igual a LT_PLUGIN_VERSION de public/luatools.js.
+# Falha antes de tocar no zip existente.
+$manifestVersion = (Get-Content -Raw -Encoding UTF8 (Join-Path $repoRoot "plugin.json") | ConvertFrom-Json).version
+$jsText = Get-Content -Raw -Encoding UTF8 (Join-Path $repoRoot "public/luatools.js")
+if ($jsText -notmatch 'const\s+LT_PLUGIN_VERSION\s*=\s*"([^"]+)"') {
+    Write-Error "LT_PLUGIN_VERSION nao encontrada em public/luatools.js; plugin.zip nao gerado."
+    exit 1
+}
+$jsVersion = $Matches[1]
+if ($manifestVersion -ne $jsVersion) {
+    Write-Error "Versao divergente: plugin.json=$manifestVersion, luatools.js LT_PLUGIN_VERSION=$jsVersion; plugin.zip nao gerado."
+    exit 1
+}
+Write-Host "Versao OK: $manifestVersion"
+
 if (Test-Path $zipPath) {
     Remove-Item $zipPath -Force
 }
